@@ -26,6 +26,12 @@ const paths = {
   info: <><circle cx="12" cy="12" r="9" /><path d="M12 11v5m0-8h.01" /></>,
   extent: <><path d="M9 4H4v5m11-5h5v5M4 15v5h5m11-5v5h-5" /><circle cx="12" cy="12" r="2.5" /></>,
   map: <><path d="m3 6 6-3 6 3 6-3v15l-6 3-6-3-6 3V6Zm6-3v15m6-12v15" /></>,
+  wind: <><path d="M3 8h11a2.5 2.5 0 1 0-2.5-2.5M2 12h17a2.5 2.5 0 1 0-2.5-2.5M4 16h10a2.5 2.5 0 1 1-2.5 2.5" /></>,
+  air: <><path d="M4 15h16M6 19h12M4 11h16M8 7h8" /><path d="M11 3h2" /></>,
+  locate: <><circle cx="12" cy="12" r="6.5" /><circle cx="12" cy="12" r="1.8" /><path d="M12 2v3.5m0 13V22M2 12h3.5m13 0H22" /></>,
+  play: <path d="m9 5 11 7-11 7V5Z" fill="currentColor" />,
+  pause: <path d="M9 5v14m6-14v14" strokeWidth="3" />,
+  bookmark: <path d="M6 4h12v17l-6-4-6 4V4Z" />,
 } satisfies Record<string, ReactNode>;
 
 export type IconName = keyof typeof paths;

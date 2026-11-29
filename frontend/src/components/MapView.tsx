@@ -4,7 +4,6 @@ import type { Layer } from "@deck.gl/core";
 import { PathLayer, PolygonLayer, ScatterplotLayer } from "@deck.gl/layers";
 import { MapboxOverlay } from "@deck.gl/mapbox";
 import maplibregl from "maplibre-gl";
-import type { FillExtrusionLayerSpecification } from "maplibre-gl";
 import { api, type CityFloodCell, type CityFloodResponse, type DrivingOption, type LatLng, type NodePrediction, type RoadRunoffForecast, type RoadSegment, type ScenarioRouteExposure, type TrafficLevel } from "../api/client";
 import { createIndiaHexGrid, getMapDetail, summarizeHexes, type HexCell, type HexGrids, type HexSummary, type IndiaBoundary, type IndiaGridCell, type MapBounds, type MapDetail } from "../map/hexGrid";
 import { loadIndiaHexWeather, type IndiaHexWeather } from "../map/nationalHexWeather";
@@ -13,6 +12,7 @@ import { useFloodStore } from "../store/useFloodStore";
 import type { MapPlace } from "./PlaceSearch";
 import { pathForFraction, routeVertexDistances, type LiveLocation, type NavigationMode, type RouteMatch, type Waypoints } from "../map/drivingPlanner";
 import Icon from "./Icon";
+import { clearNavigationScene, showNavigationScene } from "../map/navigationScene";
 
 export interface CityHeat {
   scene_id: string;
@@ -46,6 +46,7 @@ const TRAFFIC_COLORS = {
   heavy: [208, 42, 42],
   unknown: [97, 111, 135],
 } satisfies Record<TrafficLevel, [number, number, number]>;
+const GUIDANCE_COLOR: [number, number, number] = [36, 95, 177];
 const TRAFFIC_LABELS: Record<TrafficLevel, string> = {
   clear: "No delay reported", slow: "Slow traffic", heavy: "Heavy delay or closure", unknown: "No segment detail",
 };
@@ -146,6 +147,13 @@ function floodTooltip(cell: Pick<IndiaWeatherHex, "airTemperatureC" | "relativeH
 type IndiaWeatherHex = IndiaGridCell & Omit<IndiaHexWeather, "id">;
 type CityFloodHover = HexSummary & { weather: IndiaWeatherHex | null };
 
+type RoadHotspot = RoadRunoff & { point: [number, number] };
+
+function openStreetView([lng, lat]: RoadHotspot["point"]) {
+  const params = new URLSearchParams({ api: "1", map_action: "pano", viewpoint: `${lat.toFixed(6)},${lng.toFixed(6)}` });
+  window.open(`https://www.google.com/maps/@?${params}`, "_blank", "noopener,noreferrer");
+}
+
 export default function MapView({
   place, cityFlood, scenarioRoadError, onReset, onCurrentLocation, drivePoints, drivingRoutes, selectedDrivingId, onPickPoint,
   navigation, assistant, weatherWidget, scenarioRoute, trafficSegments, cameraControl,
@@ -169,6 +177,8 @@ export default function MapView({
   const container = useRef<HTMLDivElement>(null);
   const map = useRef<maplibregl.Map | null>(null);
   const overlay = useRef<MapboxOverlay | null>(null);
+  const currentLocationHandler = useRef(onCurrentLocation);
+  currentLocationHandler.current = onCurrentLocation;
   const driveMarker = useRef<maplibregl.Marker | null>(null);
   const [mapError, setMapError] = useState(false);
   const [detail, setDetail] = useState<MapDetail>("city");
@@ -240,6 +250,52 @@ export default function MapView({
   const simulatedDrive = navigation.mode === "simulating" || navigation.mode === "arrived";
   const currentRoadScreen = canScreenRoads && roadScreen?.source === roadCells ? roadScreen : null;
   const roadSegments = currentRoadScreen?.segments;
+  const roadRiskPoints = useMemo(() => {
+    const candidates: RoadHotspot[] = [];
+    const unique = new Set<string>();
+    for (const segment of roadSegments ?? []) {
+      if (segment.runoffMm < 1) continue;
+      const point: [number, number] = [
+        (segment.path[0][0] + segment.path[1][0]) / 2,
+        (segment.path[0][1] + segment.path[1][1]) / 2,
+      ];
+      const key = `${point[0].toFixed(6)}:${point[1].toFixed(6)}`;
+      if (unique.has(key)) continue;
+      unique.add(key);
+      candidates.push({ ...segment, point });
+    }
+    const minimumDistanceM = viewZoom < 10.5 ? 350 : viewZoom < 12 ? 220
+      : viewZoom < 13.5 ? 140 : viewZoom < 15 ? 90 : 55;
+    const buckets = new Map<string, { x: number; y: number }[]>();
+    const accepted: RoadHotspot[] = [];
+    const minimumDistanceSquared = minimumDistanceM ** 2;
+    candidates.sort((left, right) => right.runoffMm - left.runoffMm);
+    for (const candidate of candidates) {
+      const [lng, lat] = candidate.point;
+      const x = lng * 111_320 * Math.cos(lat * Math.PI / 180);
+      const y = lat * 110_574;
+      const bucketX = Math.floor(x / minimumDistanceM);
+      const bucketY = Math.floor(y / minimumDistanceM);
+      let tooClose = false;
+      for (let dx = -1; dx <= 1 && !tooClose; dx++) {
+        for (let dy = -1; dy <= 1 && !tooClose; dy++) {
+          for (const nearby of buckets.get(`${bucketX + dx}:${bucketY + dy}`) ?? []) {
+            if ((nearby.x - x) ** 2 + (nearby.y - y) ** 2 < minimumDistanceSquared) {
+              tooClose = true;
+              break;
+            }
+          }
+        }
+      }
+      if (tooClose) continue;
+      accepted.push(candidate);
+      const key = `${bucketX}:${bucketY}`;
+      const bucket = buckets.get(key);
+      if (bucket) bucket.push({ x, y });
+      else buckets.set(key, [{ x, y }]);
+    }
+    return accepted;
+  }, [roadSegments, viewZoom]);
   const selectedRoad = pickedRoad && roadSegments?.includes(pickedRoad) ? pickedRoad : null;
 
   useEffect(() => {
@@ -386,7 +442,7 @@ export default function MapView({
       showUserLocation: true,
       showAccuracyCircle: true,
     });
-    geolocate.on("geolocate", (event) => onCurrentLocation?.({ lat: event.coords.latitude, lng: event.coords.longitude }));
+    geolocate.on("geolocate", (event) => currentLocationHandler.current?.({ lat: event.coords.latitude, lng: event.coords.longitude }));
     instance.addControl(geolocate, "bottom-right");
     const deckOverlay = new MapboxOverlay({
       layers: [],
@@ -400,6 +456,8 @@ export default function MapView({
           case "forecast-road-runoff":
           case "scenario-road-runoff":
             return `${object.name}\n${roadRunoffBand(object.runoffMm).label} · ${object.runoffMm.toFixed(1)} mm of modeled runoff\n${layer.id === "forecast-road-runoff" ? "Forecast-based" : "Rainfall scenario"} · 300 m grid`;
+          case "city-road-risk-points":
+            return `${object.name}\n${object.runoffMm.toFixed(1)} mm screened runoff\nOpen 360° Street View (new tab)`;
           case "driving-traffic":
             return TRAFFIC_LABELS[object.level as TrafficLevel];
           case "driving-scenario":
@@ -476,7 +534,7 @@ export default function MapView({
       map.current = null;
       cameraControl.current = null;
     };
-  }, [onCurrentLocation, cameraControl]);
+  }, [cameraControl]);
 
   useEffect(() => {
     const instance = map.current;
@@ -549,41 +607,16 @@ export default function MapView({
   useEffect(() => {
     const instance = map.current;
     if (!instance) return;
-    let live = true;
-    const updateBuildings = () => {
-      if (!live || !instance.isStyleLoaded()) return;
-      const style = instance.getStyle();
-      if (!navigationActive) {
-        if (instance.getLayer("cityshield-drive-buildings")) instance.removeLayer("cityshield-drive-buildings");
-        return;
-      }
-      const hasBuildings = Boolean(style.sources.protomaps && style.layers?.some((layer) =>
-        "source" in layer && layer.source === "protomaps"
-        && "source-layer" in layer && layer["source-layer"] === "buildings",
-      ));
-      if (!hasBuildings || instance.getLayer("cityshield-drive-buildings")) return;
-      const extrusion: FillExtrusionLayerSpecification = {
-        id: "cityshield-drive-buildings",
-        type: "fill-extrusion",
-        source: "protomaps",
-        "source-layer": "buildings",
-        minzoom: 14,
-        paint: {
-          "fill-extrusion-color": "#c9dce9",
-          "fill-extrusion-height": ["max", 4, ["to-number", ["get", "height"], 8]],
-          "fill-extrusion-base": ["max", 0, ["to-number", ["get", "min_height"], 0]],
-          "fill-extrusion-opacity": 0.82,
-        },
-      };
-      const firstLabel = style.layers?.find((layer) => layer.type === "symbol")?.id;
-      instance.addLayer(extrusion, firstLabel);
+    if (!navigationActive) {
+      clearNavigationScene(instance);
+      return;
+    }
+    const update = () => {
+      if (showNavigationScene(instance)) instance.off("style.load", update);
     };
-    if (instance.isStyleLoaded()) updateBuildings();
-    else instance.once("style.load", updateBuildings);
-    return () => {
-      live = false;
-      instance.off("style.load", updateBuildings);
-    };
+    instance.on("style.load", update);
+    update();
+    return () => { instance.off("style.load", update); };
   }, [navigationActive]);
 
   useEffect(() => {
@@ -594,6 +627,7 @@ export default function MapView({
       driveMarker.current?.remove();
       driveMarker.current = null;
       instance.getContainer().querySelectorAll(".gps-navigation-marker").forEach((marker) => marker.remove());
+      if (!navigationActive && (instance.getPitch() || instance.getBearing())) instance.jumpTo({ pitch: 0, bearing: 0 });
       if (!navigationActive && navigation.mode === "idle") {
         const bounds = new maplibregl.LngLatBounds();
         for (const coordinate of selectedDrivingRoute?.coordinates ?? []) bounds.extend(coordinate);
@@ -668,6 +702,33 @@ export default function MapView({
       canvas.style.cursor = "";
     };
   }, [onPickPoint]);
+
+  useEffect(() => {
+    const instance = map.current;
+    if (!instance || onPickPoint || !roadRiskPoints.length) return;
+    const canvas = instance.getCanvas();
+    const openNearest = (event: KeyboardEvent) => {
+      if (event.key !== "Enter") return;
+      const center = instance.project(instance.getCenter());
+      let nearest: RoadHotspot | undefined;
+      let best = Infinity;
+      for (const hotspot of roadRiskPoints) {
+        const position = instance.project(hotspot.point);
+        const distance = Math.hypot(position.x - center.x, position.y - center.y);
+        if (distance < best) { nearest = hotspot; best = distance; }
+      }
+      if (!nearest) return;
+      event.preventDefault();
+      openStreetView(nearest.point);
+    };
+    canvas.setAttribute("aria-description", "Press Enter to open Street View for the road hotspot nearest the map center in a new tab.");
+    canvas.addEventListener("keydown", openNearest);
+    return () => {
+      canvas.removeEventListener("keydown", openNearest);
+      canvas.removeAttribute("aria-description");
+      if (canvas.style.cursor === "pointer") canvas.style.cursor = "";
+    };
+  }, [onPickPoint, roadRiskPoints]);
 
   useEffect(() => {
     const instance = map.current;
@@ -823,6 +884,30 @@ export default function MapView({
         },
       }));
     }
+    if (roadRiskPoints.length) {
+      layers.push(new ScatterplotLayer<RoadHotspot>({
+        id: "city-road-risk-points",
+        data: roadRiskPoints,
+        getPosition: (hotspot) => hotspot.point,
+        getRadius: 5,
+        radiusMinPixels: 4,
+        radiusMaxPixels: 7,
+        getFillColor: [139, 39, 46, 235],
+        getLineColor: [255, 255, 255, 245],
+        lineWidthMinPixels: 1,
+        stroked: true,
+        pickable: !onPickPoint,
+        onClick: ({ object }) => {
+          if (!object || onPickPoint) return false;
+          openStreetView(object.point);
+          return true;
+        },
+        onHover: ({ object }) => {
+          const canvas = map.current?.getCanvas();
+          if (canvas && !onPickPoint) canvas.style.cursor = object ? "pointer" : "";
+        },
+      }));
+    }
     if (visibility.pilotFlood && result) {
       layers.push(new PathLayer<RoadSegment>({
         id: "flood-roads",
@@ -877,18 +962,20 @@ export default function MapView({
     }
     if (drivingRoutes?.length) {
       const selected = drivingRoutes.find((option) => option.id === selectedDrivingId);
+      const selectedColor = navigationActive ? GUIDANCE_COLOR : TRAFFIC_COLORS.unknown;
+      const selectedWidth = navigationActive ? 8 : 7;
       const paths = drivingRoutes.filter((option) => option !== selected);
       if (selected) paths.push(selected);
       layers.push(new PathLayer<DrivingOption>({
         id: "driving-route-options",
         data: paths,
         getPath: (option) => option.coordinates,
-        getColor: (option) => option.id === selectedDrivingId ? TRAFFIC_COLORS.unknown : [87, 104, 140, 140],
-        getWidth: (option) => option.id === selectedDrivingId ? 7 : 4,
+        getColor: (option) => option.id === selectedDrivingId ? selectedColor : [87, 104, 140, 140],
+        getWidth: (option) => option.id === selectedDrivingId ? selectedWidth : 4,
         widthUnits: "pixels",
         capRounded: true,
         jointRounded: true,
-        updateTriggers: { getColor: selectedDrivingId, getWidth: selectedDrivingId },
+        updateTriggers: { getColor: [selectedDrivingId, navigationActive], getWidth: [selectedDrivingId, navigationActive] },
       }));
       if (selected && scenarioRoute?.spans.length) {
         const distances = routeVertexDistances(selected.coordinates);
@@ -907,7 +994,7 @@ export default function MapView({
         }));
         layers.push(new PathLayer<DrivingOption>({
           id: "scenario-route-centerline", data: [selected], getPath: (option) => option.coordinates,
-          getColor: TRAFFIC_COLORS.unknown, getWidth: 7, widthUnits: "pixels", jointRounded: true,
+          getColor: selectedColor, getWidth: selectedWidth, widthUnits: "pixels", jointRounded: true,
         }));
       }
       const traffic = trafficSegments ?? selected?.traffic_segments;
@@ -931,7 +1018,7 @@ export default function MapView({
   }, [cityFlood, floodHexes, indiaGrid, indiaHeatHexes, indiaRainHexes, indiaCompoundHexes, nationalLayerActive, nationalWeather,
     nationalWeatherLoading,
     result, route, selectedRoute, visibility, drivingRoutes, selectedDrivingId, heatOffset, roadSegments,
-    scenarioRoute, trafficSegments, selectNode, simulationActive, selectedRoad, onPickPoint]);
+    scenarioRoute, trafficSegments, selectNode, simulationActive, selectedRoad, onPickPoint, roadRiskPoints, navigationActive]);
 
   return (
     <>
@@ -987,6 +1074,7 @@ export default function MapView({
           </>}
           {visibility.cityRoads && <div className="flood-legend road-runoff-legend">
             <strong>{simulationActive ? "Road runoff · rainfall scenario" : "Road flood risk · next 3 hours"}</strong>
+            {roadRiskPoints.length > 0 && <span><i className="road-risk-dot" /> Select a hotspot for 360° Street View</span>}
             {roadSegments?.length ? ROAD_RUNOFF_BANDS.map(({ label, range, color }) => <span key={label}>
               <i style={{ background: `rgb(${color.join(",")})` }} />{label} · {range}
             </span>) : <span role="status">{mapError ? "Road geometry unavailable."

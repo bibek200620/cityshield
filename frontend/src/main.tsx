@@ -7,6 +7,7 @@ import "./weather.css";
 
 const Atlas = lazy(() => import("./App"));
 const LandingPage = lazy(() => import("./landing/LandingPage"));
+const WeatherPage = lazy(() => import("./weather/WeatherPage"));
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
@@ -15,6 +16,7 @@ ReactDOM.createRoot(document.getElementById("root")!).render(
         <Routes>
           <Route path="/" element={<Atlas />} />
           <Route path="/welcome" element={<LandingPage />} />
+          <Route path="/weather" element={<WeatherPage />} />
         </Routes>
       </Suspense>
     </BrowserRouter>

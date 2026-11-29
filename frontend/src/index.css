@@ -228,6 +228,7 @@ button:enabled, summary { cursor: pointer; }
 .map-legend span { display: inline-flex; align-items: center; gap: 5px; }
 .map-legend i { display: inline-block; width: 12px; height: 9px; border: 1px solid #14233a40; border-radius: 2px; }
 .map-legend .road-segment-swatch { width: 15px; height: 3px; border: 0; background: #b16720; }
+.map-legend .road-risk-dot { width: 9px; height: 9px; border-radius: 50%; background: #8b272e; }
 .map-legend .heat-scale { width: 25px; background-color: #fff; }
 
 .tool-panel {
